@@ -25,15 +25,15 @@ import (
 )
 
 const catalogueName = "podcairn.sqlite"
-const catalogueVersion = 21
+const catalogueVersion = 24
 
-//go:embed catalogue_v21.sql
+//go:embed catalogue_v24.sql
 var catalogueBaseline string
 
 // Keep each admitted source schema frozen when a later schema is registered.
 func catalogueSchemaSQL(version int) string {
 	switch version {
-	case 21:
+	case 24:
 		return catalogueBaseline
 	default:
 		return ""
@@ -551,6 +551,7 @@ type catalogueQuery interface {
 func catalogueInvariantQueries() []catalogueInvariant {
 	checks := []catalogueInvariant{
 		acquisitionRuleInvariant(),
+		{query: trustedNetworkRows, networkRules: true},
 		podcastInvariant(`SELECT EXISTS(SELECT 1 FROM podcasts WHERE /*affected*/ (retired NOT IN (0,1) OR (retired=1 AND paused!=1)))`, "podcast_id"),
 		podcastInvariant(`SELECT EXISTS(SELECT 1 FROM podcasts p WHERE /*affected*/ ((p.accepted_generation IS NOT NULL AND p.observed_item_count!=(SELECT count(*) FROM accepted_items a WHERE a.podcast_id=p.podcast_id)) OR (p.accepted_generation IS NULL AND EXISTS(SELECT 1 FROM accepted_items a WHERE a.podcast_id=p.podcast_id))))`, "p.podcast_id"),
 		podcastInvariant(`SELECT EXISTS(SELECT 1 FROM podcasts p LEFT JOIN folder_claims f ON f.podcast_id=p.podcast_id WHERE /*affected*/ (f.podcast_id IS NULL OR f.claim_key!=p.folder_claim_key OR f.exact_name!=p.folder_name))`, "p.podcast_id"),
@@ -600,7 +601,9 @@ func catalogueInvariantQueries() []catalogueInvariant {
 		globalInvariant(`SELECT EXISTS(SELECT 1 FROM wavpack_correction_proofs w JOIN companion_assets a ON a.asset_id=w.asset_id WHERE a.kind!='wavpack-correction' OR a.state!='retained') OR EXISTS(SELECT 1 FROM companion_assets a WHERE a.kind='wavpack-correction' AND a.state='retained' AND NOT EXISTS(SELECT 1 FROM wavpack_correction_proofs w WHERE w.asset_id=a.asset_id))`))
 	checks = append(checks, globalInvariant(`SELECT EXISTS(SELECT 1 FROM companion_representation_mimes m JOIN companion_assets a ON a.asset_id=m.asset_id WHERE a.kind!='transcript' OR a.state!='retained')`), globalInvariant(`SELECT EXISTS(SELECT 1 FROM companion_intent_mimes m JOIN companion_file_intents i ON i.podcast_id=m.podcast_id JOIN companion_declarations d ON d.declaration_id=i.declaration_id WHERE d.kind!='transcript')`))
 	checks = append(checks, globalInvariant(`SELECT EXISTS(SELECT 1 FROM companion_caption_declarations c JOIN companion_declarations d ON d.declaration_id=c.declaration_id WHERE d.kind!='transcript')`))
-	checks = append(checks, globalInvariant(`SELECT EXISTS(SELECT 1 FROM show_artwork_roles r JOIN podcasts p ON p.podcast_id=r.podcast_id LEFT JOIN companion_declarations d ON d.declaration_id=r.declaration_id WHERE r.source_generation>p.source_generation OR r.last_generation>p.generation OR (r.declaration_id IS NOT NULL AND (d.podcast_id!=r.podcast_id OR d.kind!='artwork' OR d.episode_id IS NOT NULL OR d.parent_id IS NOT NULL)))`), globalInvariant(`SELECT EXISTS(SELECT 1 FROM show_artwork_roles GROUP BY podcast_id HAVING count(DISTINCT role)!=2 OR max(CASE WHEN role='rss' THEN last_generation END)!=max(CASE WHEN role='itunes' THEN last_generation END))`))
+	checks = append(checks,
+		podcastInvariant(`SELECT EXISTS(SELECT 1 FROM artwork_roles r JOIN podcasts p ON p.podcast_id=r.podcast_id WHERE /*affected*/ (r.source_generation>p.source_generation OR r.last_generation>p.generation))`, "r.podcast_id"),
+		podcastInvariant(`SELECT EXISTS(SELECT 1 FROM artwork_roles WHERE /*affected*/ 1 GROUP BY podcast_id,episode_key HAVING count(DISTINCT role)!=CASE WHEN episode_key='' THEN 3 ELSE 2 END OR max(CASE WHEN role='itunes' THEN last_generation END)!=max(CASE WHEN role='media' THEN last_generation END) OR (episode_key='' AND max(CASE WHEN role='rss' THEN last_generation END)!=max(CASE WHEN role='itunes' THEN last_generation END)))`, "podcast_id"))
 	return checks
 }
 
@@ -613,6 +616,14 @@ func checkCatalogueInvariantVersion(ctx context.Context, q catalogueQuery) error
 }
 
 func checkCatalogueInvariant(ctx context.Context, q catalogueQuery, check catalogueInvariant, query string, args ...any) error {
+	if check.networkRules {
+		rows, e := q.QueryContext(ctx, query, args...)
+		if e != nil {
+			return errCatalogue
+		}
+		_, e = readTrustedNetworkRules(rows)
+		return e
+	}
 	if check.rulePatterns {
 		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
